@@ -11,6 +11,16 @@ from botocore.session import get_session
 from cyint_aws_ml_ops_tools.universal.pipeline import create_s3bucket_if_not_exist, resolve_aws_credentials, validate_request_model
 
 
+def validate_job_command(command):
+    # AWS JobCommand.Name is a string shape without an SDK enum. Validate the
+    # documented service values before credential lookup, uploads or writes.
+    # https://docs.aws.amazon.com/glue/latest/webapi/API_JobCommand.html
+    if not isinstance(command, str) or command not in {
+        "glueetl", "pythonshell", "gluestreaming", "glueray",
+    }:
+        raise ValueError("A supported Glue job command is required")
+
+
 def define_job(
     name,
     command,
@@ -32,6 +42,8 @@ def define_job(
     Primary function to call when defining a new job in a Jupyter notebook or script. This function is designed to succeed regardless of existing
     state of the system.
     """
+    validate_job_command(command)
+
     environment_prefix_name = environment_prefix
 
     aws_access_key_id, aws_secret_key_id = resolve_aws_credentials(aws_access_key, aws_secret_key)
@@ -96,6 +108,7 @@ def validate_glue_request(operation, request):
 
 
 def prepare_job_requests(name, command, destination_key, role_arn, python_version, job_configuration):
+    validate_job_command(command)
     if not isinstance(job_configuration, dict):
         raise TypeError("Job configuration must be a dictionary")
     command_object = {"Name": command, "ScriptLocation": destination_key, "PythonVersion": python_version}
