@@ -6,6 +6,7 @@ from cyint_aws_ml_ops_tools.glue import jobs
 def test_unsupported_command_rejected_before_provider_effects(mocker, command):
     glue, s3 = mocker.Mock(), mocker.Mock()
     glue.get_trigger.return_value = {"Trigger": {"Type": "ON_DEMAND", "State": "CREATED"}}
+    credentials = mocker.patch.object(jobs, "resolve_aws_credentials")
     factory = mocker.patch.object(jobs.boto3, "client", side_effect=[glue, s3])
     with pytest.raises(ValueError, match="supported Glue job command"):
         jobs.define_job(name="consumer", command=command, file_location="script.py",
@@ -13,6 +14,7 @@ def test_unsupported_command_rejected_before_provider_effects(mocker, command):
             aws_access_key="testing", aws_secret_key="testing", region="us-east-1",
             role="arn:aws:iam::123456789012:role/qualification",
             glue_script_bucket="scripts", environment_prefix="qualification-")
+    credentials.assert_not_called()
     factory.assert_not_called()
     assert glue.mock_calls == []
     assert s3.mock_calls == []
