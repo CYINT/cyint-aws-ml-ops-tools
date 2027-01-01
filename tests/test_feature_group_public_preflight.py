@@ -66,7 +66,7 @@ def test_real_sdk_online_only_new_group_request_omits_empty_offline_config(mocke
     mocker.patch.object(feature_store.boto3, "client", side_effect=[sm, s3])
     with Stubber(sm) as service, Stubber(s3) as storage:
         service.add_client_error("describe_feature_group", "ResourceNotFound", expected_params={"FeatureGroupName": "qualification-features"})
-        storage.add_response("create_bucket", {}, {"Bucket": "qualification-data"})
+        storage.add_response("list_buckets", {"Buckets": [{"Name": "qualification-data"}]}, {"Prefix": "qualification-data", "BucketRegion": "us-east-1"})
         service.add_response("create_feature_group", {"FeatureGroupArn": ARN}, request())
         assert feature_store.define_feature_group(**arguments()) == {"feature_group": {"FeatureGroupArn": ARN}}
         service.assert_no_pending_responses()
@@ -91,7 +91,7 @@ def test_real_sdk_opted_in_recreate_uses_validated_request_after_confirmed_absen
     with Stubber(sm) as service, Stubber(s3) as storage:
         service.add_response("describe_feature_group", old, {"FeatureGroupName": "qualification-features"})
         service.add_response("describe_feature_group", old, {"FeatureGroupName": "qualification-features"})
-        storage.add_response("create_bucket", {}, {"Bucket": "qualification-data"})
+        storage.add_response("list_buckets", {"Buckets": [{"Name": "qualification-data"}]}, {"Prefix": "qualification-data", "BucketRegion": "us-east-1"})
         service.add_response("delete_feature_group", {}, {"FeatureGroupName": "qualification-features"})
         service.add_response("describe_feature_group", {**old, "FeatureGroupStatus": "Deleting"}, {"FeatureGroupName": "qualification-features"})
         service.add_client_error("describe_feature_group", "ResourceNotFound", expected_params={"FeatureGroupName": "qualification-features"})
@@ -100,7 +100,7 @@ def test_real_sdk_opted_in_recreate_uses_validated_request_after_confirmed_absen
         assert result["feature_group"]["FeatureGroupArn"] == ARN
         service.assert_no_pending_responses()
         storage.assert_no_pending_responses()
-    assert order == ["DescribeFeatureGroup", "DescribeFeatureGroup", "CreateBucket", "DeleteFeatureGroup", "DescribeFeatureGroup", "DescribeFeatureGroup", "CreateFeatureGroup"]
+    assert order == ["DescribeFeatureGroup", "DescribeFeatureGroup", "ListBuckets", "DeleteFeatureGroup", "DescribeFeatureGroup", "DescribeFeatureGroup", "CreateFeatureGroup"]
     pause.assert_called_once_with(10)
     assert supplied == before
     assert "ResolvedOutputS3Uri" not in desired["S3StorageConfig"]
@@ -138,6 +138,7 @@ def test_default_offline_store_destination_cannot_leak_across_calls(mocker):
         sm.describe_feature_group.side_effect = ClientError({"Error": {"Code": "ResourceNotFound"}}, "DescribeFeatureGroup")
     for storage in (storage1, storage2):
         storage.meta.region_name = "us-east-1"
+        storage.list_buckets.return_value = {"Buckets": [{"Name": "qualification-first"}, {"Name": "qualification-second"}]}
     mocker.patch.object(feature_store.boto3, "client", side_effect=[sm1, storage1, sm2, storage2])
     feature_store.define_feature_group(**arguments(name="first", data_lake_bucket="first", s3_key="prefix"))
     feature_store.define_feature_group(**arguments(name="second", data_lake_bucket="second"))
@@ -151,6 +152,7 @@ def test_derived_s3_prefix_preserves_explicit_encryption_configuration(mocker):
     sm, storage = mocker.Mock(), mocker.Mock()
     sm.describe_feature_group.side_effect = ClientError({"Error": {"Code": "ResourceNotFound"}}, "DescribeFeatureGroup")
     storage.meta.region_name = "us-east-1"
+    storage.list_buckets.return_value = {"Buckets": [{"Name": "qualification-data"}]}
     mocker.patch.object(feature_store.boto3, "client", side_effect=[sm, storage])
     feature_store.define_feature_group(**arguments(offline_store_config=supplied_offline, s3_key="new-prefix"))
     assert sm.create_feature_group.call_args.kwargs["OfflineStoreConfig"]["S3StorageConfig"] == {

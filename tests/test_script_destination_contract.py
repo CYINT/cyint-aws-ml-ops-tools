@@ -21,15 +21,21 @@ from cyint_aws_ml_ops_tools.glue import jobs
     ('scripts/a\nb.py', 'scripts/a\nb.py'),
     ('s3://qualification-scripts/scripts/a%0Ab.py', 'scripts/a\nb.py'),
 ])
-def test_public_job_binds_uploaded_key_and_canonical_script_uri(mocker, destination, expected_key):
+def test_public_job_binds_uploaded_key_and_canonical_script_uri(mocker, destination, expected_key, tmp_path):
+    source = tmp_path / "script.py"
+    source.write_bytes(b"pass")
+    mocker.patch.object(jobs, "uuid4").return_value.hex = "a" * 32
+    prefix, sep, filename = expected_key.rpartition("/")
+    expected_key = prefix + sep + "a" * 32 + "-" + filename
     glue, s3 = mocker.Mock(), mocker.Mock()
     glue.get_trigger.return_value = {"Trigger": {"Type": "ON_DEMAND", "State": "CREATED"}}
     s3.meta.region_name = "us-east-1"
+    s3.list_buckets.return_value = {"Buckets": [{"Name": "qualification-scripts"}]}
     mocker.patch.object(jobs.boto3, "client", side_effect=[glue, s3])
-    jobs.define_job("job", "glueetl", "script.py", destination, "trigger", "ON_DEMAND",
+    jobs.define_job("job", "glueetl", source, destination, "trigger", "ON_DEMAND",
                     aws_access_key="testing", aws_secret_key="testing", region="us-east-1", role="qualification",
                     glue_script_bucket="scripts", environment_prefix="qualification-")
-    s3.upload_file.assert_called_once_with("script.py", "qualification-scripts", expected_key)
+    s3.put_object.assert_called_once_with(Bucket="qualification-scripts", Key=expected_key, IfNoneMatch="*", Body=mocker.ANY)
     location = glue.update_job.call_args.kwargs["JobUpdate"]["Command"]["ScriptLocation"]
     uri = urlsplit(location)
     assert uri.scheme == "s3" and uri.netloc == "qualification-scripts"
@@ -38,7 +44,7 @@ def test_public_job_binds_uploaded_key_and_canonical_script_uri(mocker, destinat
 
 
 @pytest.mark.parametrize("destination", [
-    "", "x" * 1025, "s3://other-bucket/script.py", "s3://qualification-scripts/",
+    "", "scripts/", "x" * 992, "x" * 1025, "s3://other-bucket/script.py", "s3://qualification-scripts/",
     "s3://qualification-scripts/script.py?versionId=unknown", "s3://qualification-scripts/script.py#fragment",
     "s3://qualification-scripts/scripts/bad%XZ.py",
     's3://qualification-scripts/scripts/a\x00b.py',
@@ -119,8 +125,12 @@ def test_invalid_or_conflicting_script_destination_stops_before_lookup_or_write(
     assert s3.mock_calls == []
 
 
-def test_direct_upload_helper_interprets_same_bucket_s3_uri_consistently(mocker):
+def test_direct_upload_helper_interprets_same_bucket_s3_uri_consistently(mocker, tmp_path):
+    source = tmp_path / "script.py"
+    source.write_bytes(b"pass")
+
     storage = mocker.Mock()
     storage.meta.region_name = "us-east-1"
-    jobs.handle_script_upload(storage, "script.py", "s3://qualification-scripts/scripts/job%20with%20spaces.py", "qualification_scripts")
-    storage.upload_file.assert_called_once_with("script.py", "qualification-scripts", "scripts/job with spaces.py")
+    storage.list_buckets.return_value = {"Buckets": [{"Name": "qualification-scripts"}]}
+    jobs.handle_script_upload(storage, source, "s3://qualification-scripts/scripts/job%20with%20spaces.py", "qualification_scripts")
+    storage.put_object.assert_called_once_with(Bucket="qualification-scripts", Key="scripts/job with spaces.py", IfNoneMatch="*", Body=mocker.ANY)

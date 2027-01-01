@@ -3,7 +3,7 @@ from copy import deepcopy
 
 import boto3
 from botocore.exceptions import ClientError, ParamValidationError
-from botocore.stub import Stubber
+from botocore.stub import Stubber, ANY
 import pytest
 
 from cyint_aws_ml_ops_tools.glue import jobs
@@ -85,30 +85,116 @@ def test_real_sdk_job_shape_rejected_before_any_provider_lookup_or_write(mocker,
     assert configuration == original
 
 
-def test_real_sdk_full_public_sequence_reads_before_writes_and_preserves_configuration(mocker):
+def test_real_sdk_full_public_sequence_reads_before_writes_and_preserves_configuration(mocker, tmp_path):
+    source = tmp_path / "script.py"
+    source.write_bytes(b"pass")
+    mocker.patch.object(jobs, "uuid4").return_value.hex = "a" * 32
+    key = "a" * 32 + "-script.py"
     glue = boto3.client("glue", region_name="us-east-1")
     s3 = boto3.client("s3", region_name="us-east-1")
     order = []
     glue.meta.events.register("before-parameter-build.*.*", lambda model, **kw: order.append(model.name))
     s3.meta.events.register("before-parameter-build.*.*", lambda model, **kw: order.append(model.name))
-    upload = mocker.patch.object(s3, "upload_file", side_effect=lambda *a, **kw: order.append("UploadFile"))
     mocker.patch.object(jobs.boto3, "client", side_effect=[glue, s3])
     configuration = {"DefaultArguments": {"--qualification": "true"}, "MaxRetries": 1}
     original = deepcopy(configuration)
-    command = {"Name": "glueetl", "ScriptLocation": "s3://qualification-scripts/script.py", "PythonVersion": "3"}
+    command = {"Name": "glueetl", "ScriptLocation": "s3://qualification-scripts/" + key, "PythonVersion": "3"}
     action = [{"JobName": "qualification-job"}]
     with Stubber(glue) as g, Stubber(s3) as storage:
         g.add_client_error("get_job", "EntityNotFoundException", expected_params={"JobName": "qualification-job"})
         g.add_client_error("get_trigger", "EntityNotFoundException", expected_params={"Name": "qualification-trigger"})
-        storage.add_response("create_bucket", {}, {"Bucket": "qualification-scripts"})
+        storage.add_response("list_buckets", {"Buckets": [{"Name": "qualification-scripts"}]}, {"Prefix": "qualification-scripts", "BucketRegion": "us-east-1"})
+        storage.add_response("put_object", {}, {"Bucket": "qualification-scripts", "Key": key, "IfNoneMatch": "*", "Body": ANY})
         g.add_response("create_job", {}, {"Name": "qualification-job", "Role": "qualification", "Command": command})
         g.add_response("update_job", {}, {"JobName": "qualification-job", "JobUpdate": {**original, "Role": "qualification", "Command": command}})
         g.add_response("create_trigger", {}, {"Name": "qualification-trigger", "Type": "ON_DEMAND", "Actions": action})
         g.add_response("update_trigger", {}, {"Name": "qualification-trigger", "TriggerUpdate": {"Actions": action}})
-        result = jobs.define_job(**arguments(job_configuration=configuration))
+        result = jobs.define_job(**arguments(file_location=source, job_configuration=configuration))
         g.assert_no_pending_responses()
         storage.assert_no_pending_responses()
-    assert order == ["GetJob", "GetTrigger", "CreateBucket", "UploadFile", "CreateJob", "UpdateJob", "CreateTrigger", "UpdateTrigger"]
+    assert order == ["GetJob", "GetTrigger", "ListBuckets", "PutObject", "CreateJob", "UpdateJob", "CreateTrigger", "UpdateTrigger"]
     assert result["job"] == {} and result["trigger"] == {}
-    upload.assert_called_once_with("script.py", "qualification-scripts", "script.py")
     assert configuration == original
+
+
+def test_update_denied_leaves_running_script_and_trigger_untouched(mocker, tmp_path):
+    glue, s3 = clients(mocker)
+    s3.meta.region_name = "us-east-1"
+    s3.list_buckets.return_value = {"Buckets": [{"Name": "qualification-scripts"}]}
+    jobs.boto3.client.side_effect = [glue, s3, glue, s3]
+    original = {"Command": {"ScriptLocation": "s3://qualification-scripts/script.py"}, "Role": "old-role"}
+    glue.get_job.return_value = {"Job": deepcopy(original)}
+    objects = {"script.py": b"old"}
+    source = tmp_path / "script.py"
+    source.write_bytes(b"replacement")
+
+    def put(*, Bucket, Key, Body, IfNoneMatch):
+        assert Bucket == "qualification-scripts" and IfNoneMatch == "*"
+        assert Key not in objects
+        objects[Key] = Body.read()
+
+    s3.put_object.side_effect = put
+    glue.update_job.side_effect = ClientError({"Error": {"Code": "AccessDeniedException"}}, "UpdateJob")
+    for _ in range(2):
+        with pytest.raises(ClientError, match="AccessDeniedException"):
+            jobs.define_job(**arguments(file_location=source))
+        update = glue.update_job.call_args.kwargs["JobUpdate"]
+        key = update["Command"]["ScriptLocation"].removeprefix("s3://qualification-scripts/")
+        assert key != "script.py" and objects[key] == b"replacement"
+        assert objects["script.py"] == b"old"
+        assert glue.get_job.return_value["Job"] == original
+    assert len(objects) == 3
+    s3.upload_file.assert_not_called()
+    s3.create_bucket.assert_not_called()
+    glue.create_job.assert_not_called()
+    glue.create_trigger.assert_not_called()
+    glue.update_trigger.assert_not_called()
+
+
+@pytest.mark.parametrize("code", ["PreconditionFailed", "ConditionalRequestConflict", "AccessDenied"])
+def test_script_write_errors_do_not_change_jobs_or_triggers(mocker, tmp_path, code):
+    glue, s3 = clients(mocker)
+    source = tmp_path / "script.py"
+    source.write_bytes(b"replacement")
+    s3.meta.region_name = "us-east-1"
+    s3.list_buckets.side_effect = [
+        {"Buckets": [{"Name": "qualification-scripts-other"}], "ContinuationToken": "next"},
+        {"Buckets": [{"Name": "qualification-scripts"}]},
+    ]
+    s3.put_object.side_effect = ClientError({"Error": {"Code": code}}, "PutObject")
+    with pytest.raises(ClientError, match=code):
+        jobs.define_job(**arguments(file_location=source))
+    assert s3.list_buckets.call_args.kwargs["ContinuationToken"] == "next"
+    assert s3.put_object.call_count == 1
+    assert s3.put_object.call_args.kwargs["IfNoneMatch"] == "*"
+    s3.create_bucket.assert_not_called()
+    s3.upload_file.assert_not_called()
+    for method in ("create_job", "update_job", "create_trigger", "update_trigger"):
+        getattr(glue, method).assert_not_called()
+
+
+@pytest.mark.parametrize("denied", [False, True])
+def test_east_bucket_must_be_owned_before_writes(mocker, denied):
+    glue, s3 = clients(mocker)
+    s3.meta.region_name = "us-east-1"
+    if denied:
+        s3.list_buckets.side_effect = ClientError({"Error": {"Code": "AccessDenied"}}, "ListBuckets")
+    else:
+        s3.list_buckets.return_value = {"Buckets": [{"Name": "qualification-scripts-other"}]}
+    with pytest.raises(ClientError if denied else ValueError):
+        jobs.define_job(**arguments())
+    s3.create_bucket.assert_not_called()
+    s3.put_object.assert_not_called()
+    glue.update_job.assert_not_called()
+
+
+def test_repeated_listing_token_stops_before_any_write(mocker):
+    glue, s3 = clients(mocker)
+    s3.meta.region_name = "us-east-1"
+    s3.list_buckets.return_value = {"Buckets": [], "ContinuationToken": "repeated"}
+    with pytest.raises(ValueError, match="continuation token"):
+        jobs.define_job(**arguments())
+    assert s3.list_buckets.call_count == 2
+    s3.create_bucket.assert_not_called()
+    s3.put_object.assert_not_called()
+    glue.update_job.assert_not_called()

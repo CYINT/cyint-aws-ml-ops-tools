@@ -50,8 +50,25 @@ def prepare_pipeline_variables(
 def create_s3bucket_if_not_exist(bucket_name, s3client):
     request = {"Bucket": bucket_name}
     region = s3client.meta.region_name
-    if region and region != "us-east-1":
-        request["CreateBucketConfiguration"] = {"LocationConstraint": region}
+    if not region:
+        raise ValueError("A bucket region is required")
+    if region == "us-east-1":
+        # CreateBucket can reset an existing bucket's ACL in this region.
+        # Even a prior absence check would race a concurrent creator.
+        query = {"Prefix": bucket_name, "BucketRegion": region}
+        seen = set()
+        while True:
+            page = s3client.list_buckets(**query)
+            if any(bucket["Name"] == bucket_name for bucket in page.get("Buckets", [])):
+                return
+            token = page.get("ContinuationToken")
+            if not token:
+                raise ValueError("Provision the named bucket in this account and us-east-1 before use")
+            if not isinstance(token, str) or token in seen:
+                raise ValueError("Invalid bucket listing continuation token")
+            seen.add(token)
+            query["ContinuationToken"] = token
+    request["CreateBucketConfiguration"] = {"LocationConstraint": region}
     try:
         s3client.create_bucket(**request)
     except ClientError as e:

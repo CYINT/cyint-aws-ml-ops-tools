@@ -77,8 +77,11 @@ Its parameter-only tracker records start/completion/failure and associates metad
 components with each training trial. Scalar strings/numbers are retained; grids
 and structured configuration use JSON strings. Exception details are not copied
 into cloud metadata. Artifact uploads remain explicit application operations.
-Bucket creation occurs once, uses the correct regional location constraint, and
-only an already-owned-bucket response is accepted as a successful existing bucket.
+In us-east-1, provision buckets in the calling account before use. The library
+requires s3:ListAllMyBuckets to confirm ownership and region with a filtered
+ListBuckets request. It never calls CreateBucket there because recreating an
+owned bucket can reset its ACL. Other regions use their location constraint
+and accept only an already-owned-bucket error as an existing bucket.
 
 
 Glue script upload and feature-group bucket preparation now use the same regional,
@@ -96,7 +99,9 @@ original body exception remains primary with a generic completion-unconfirmed no
 Complete explicit credentials and the legacy AWS_ACCESS_KEY/AWS_SECRET_KEY pair
 remain supported. If neither is supplied, boto3 uses its normal credential provider
 chain, including session tokens and execution roles. Partial/empty pairs are rejected
-without mixing credential sources. Do not put credentials in notebook or .env output.
+without mixing credential sources. Before upgrading, verify the active AWS account
+and role. An ambient profile or instance role can now authorize writes even when
+legacy credentials are absent. Do not put credentials in notebook or .env output.
 
 The offline test audit hook denies socket/DNS, subprocess and shell execution using
 PermissionError. Standard-library metadata probes can handle this denial using native
@@ -142,9 +147,14 @@ I/O failure can leave the old online store deleted. These checks are not a resto
 
 The public Glue job binds ScriptLocation to the same bucket/key uploaded by the
 library. destination_key accepts a raw object key or an S3 URI in the configured
-script bucket; cross-bucket URIs are rejected before any write. Raw keys are retained
-for upload and encoded for the canonical script URI. S3 URI paths are decoded once;
-queries, fragments and invalid encodings are rejected rather than silently remapped.
+script bucket. Cross-bucket URIs, queries, fragments and invalid encodings are
+rejected. URI paths are decoded once. Each define_job call prefixes the filename
+with a random 32-character deployment ID and a hyphen in the same directory.
+Allow 33 extra UTF-8 bytes in the key and grant the job role access to that prefix.
+All script uploads require a fresh key and use a conditional S3 PutObject.
+If Glue rejects an update, the old script remains intact. Keep prior versions
+for rollback and remove unreferenced objects only after checking job references
+and in-flight runs. Direct handle_script_upload uses the exact supplied key.
 Direct handle_job callers continue to supply their intended existing script location.
 
 

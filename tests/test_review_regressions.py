@@ -23,7 +23,7 @@ def test_script_bucket_failure_prevents_upload_and_job_mutation(mocker, code):
     s3 = boto3.client("s3", region_name="us-west-2")
     glue = mocker.Mock()
     glue.get_trigger.return_value = {"Trigger": {"Type": "ON_DEMAND", "State": "CREATED"}}
-    upload = mocker.patch.object(s3, "upload_file")
+    upload = mocker.patch.object(s3, "put_object")
     mocker.patch.object(jobs.boto3, "client", side_effect=[glue, s3])
     with Stubber(s3) as stub:
         stub.add_client_error("create_bucket", code, expected_params={
@@ -43,20 +43,24 @@ def test_script_bucket_failure_prevents_upload_and_job_mutation(mocker, code):
 
 
 @pytest.mark.parametrize("region,existing", [("us-east-1", False), ("us-west-2", False), ("us-west-2", True)])
-def test_script_upload_uses_regional_request_and_preserves_destination(mocker, region, existing):
+def test_script_upload_uses_regional_request_and_preserves_destination(mocker, region, existing, tmp_path):
+    source = tmp_path / "script.py"
+    source.write_bytes(b"pass")
     s3 = boto3.client("s3", region_name=region)
-    upload = mocker.patch.object(s3, "upload_file", return_value=None)
+    upload = mocker.patch.object(s3, "put_object", return_value=None)
     request = {"Bucket": "qualification-scripts"}
     if region != "us-east-1":
         request["CreateBucketConfiguration"] = {"LocationConstraint": region}
     with Stubber(s3) as stub:
-        if existing:
+        if region == "us-east-1":
+            stub.add_response("list_buckets", {"Buckets": [{"Name": "qualification-scripts"}]}, {"Prefix": "qualification-scripts", "BucketRegion": "us-east-1"})
+        elif existing:
             stub.add_client_error("create_bucket", "BucketAlreadyOwnedByYou", expected_params=request)
         else:
             stub.add_response("create_bucket", {}, request)
-        jobs.handle_script_upload(s3, "script.py", "scripts/job.py", "qualification_scripts")
+        jobs.handle_script_upload(s3, source, "scripts/job.py", "qualification_scripts")
         stub.assert_no_pending_responses()
-    upload.assert_called_once_with("script.py", "qualification-scripts", "scripts/job.py")
+    upload.assert_called_once_with(Bucket="qualification-scripts", Key="scripts/job.py", IfNoneMatch="*", Body=mocker.ANY)
 
 
 def definition():
@@ -92,7 +96,7 @@ def test_recreate_confirms_bucket_then_delete_then_absence_then_create(mocker):
     mocker.patch.object(feature_store.boto3, "client", side_effect=[sm, s3])
     mocker.patch.object(feature_store, "is_feature_group_new", return_value=False)
     mocker.patch.object(feature_store, "is_feature_group_different", return_value=True)
-    s3.create_bucket.side_effect = lambda **kw: events.append("bucket")
+    s3.list_buckets.side_effect = lambda **kw: events.append("bucket") or {"Buckets": [{"Name": "qualification-data"}]}
     sm.delete_feature_group.side_effect = lambda **kw: events.append("delete")
     def absent(**kw):
         events.append("absent")
@@ -118,6 +122,7 @@ def test_deletion_polling_waits_for_provider_not_found(mocker):
 def test_failed_or_unconfirmed_deletion_never_recreates(mocker, state, exception):
     sm, s3 = mocker.Mock(), mocker.Mock()
     s3.meta = SimpleNamespace(region_name="us-east-1")
+    s3.list_buckets.return_value = {"Buckets": [{"Name": "qualification-data"}]}
     sm.describe_feature_group.return_value = {"FeatureGroupStatus": state}
     mocker.patch.object(feature_store.boto3, "client", side_effect=[sm, s3])
     mocker.patch.object(feature_store, "is_feature_group_new", return_value=False)

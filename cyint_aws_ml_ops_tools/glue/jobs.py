@@ -1,5 +1,6 @@
 import os
 import re
+from uuid import uuid4
 from urllib.parse import quote, unquote, urlsplit
 from copy import deepcopy
 from functools import lru_cache
@@ -79,7 +80,15 @@ def define_job(
     glue_script_bucket_name = f"{environment_prefix_name}{glue_script_bucket_name}"
 
     # Pure request validation and current-state reads precede every cloud write.
-    _, script_location = prepare_script_destination(glue_script_bucket_name.replace("_", "-"), destination_key)
+    bucket = glue_script_bucket_name.replace("_", "-")
+    key, _ = prepare_script_destination(bucket, destination_key)
+    # Never replace the executable used by an existing job. Only an accepted
+    # Glue write may bind this upload to a job and its execution role.
+    directory, separator, filename = key.rpartition("/")
+    if not filename:
+        raise ValueError("Script destination must include a filename")
+    versioned_key = f"{directory}{separator}{uuid4().hex}-{filename}"
+    _, script_location = prepare_script_destination(bucket, versioned_key)
     job_requests = prepare_job_requests(
         job_name, command, script_location, role_arn, python_version, job_configuration,
     )
@@ -90,7 +99,7 @@ def define_job(
     new_trigger = read_trigger_state(glueclient, trigger_environment_name, trigger_type)
 
     response_script = handle_script_upload(
-        s3client, file_location, destination_key, glue_script_bucket_name,
+        s3client, file_location, script_location, glue_script_bucket_name,
     )
     response_job = apply_job_requests(glueclient, new_job, job_requests)
     response_trigger = apply_trigger_requests(glueclient, new_trigger, trigger_requests)
@@ -159,7 +168,7 @@ def prepare_script_destination(bucket, destination):
 
 def handle_script_upload(s3client, file_location, destination_key, glue_script_bucket):
     """
-    Uploads the Glue Job script to the S3 bucket, and creates the necessary environment bucket if it doesn't exist.
+    Upload a script once. Reject existing keys, conflicting writes and access errors.
     """
 
     glue_script_bucket_sanitized = glue_script_bucket.replace("_", "-")
@@ -167,11 +176,10 @@ def handle_script_upload(s3client, file_location, destination_key, glue_script_b
 
     create_s3bucket_if_not_exist(glue_script_bucket_sanitized, s3client)
 
-    response = s3client.upload_file(
-        file_location, glue_script_bucket_sanitized, object_key
-    )
-
-    return response
+    with open(file_location, "rb") as script:
+        s3client.put_object(
+            Bucket=glue_script_bucket_sanitized, Key=object_key, Body=script, IfNoneMatch="*",
+        )
 
 
 def prepare_trigger_definition(job_name, trigger_type, trigger_definition):

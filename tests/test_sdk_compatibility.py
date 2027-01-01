@@ -75,6 +75,7 @@ def test_changed_group_refuses_deletion_without_explicit_opt_in(mocker):
 
 def test_explicit_opt_in_preserves_recreate_contract(mocker):
     sm, s3 = _changed_group(mocker)
+    s3.list_buckets.return_value = {"Buckets": [{"Name": "qualification-data"}]}
     wait = mocker.patch.object(feature_store, "wait_for_feature_group_deletion")
     result = feature_store.define_feature_group(**_definition(), allow_recreate=True)
     sm.delete_feature_group.assert_called_once_with(FeatureGroupName="qualification-features")

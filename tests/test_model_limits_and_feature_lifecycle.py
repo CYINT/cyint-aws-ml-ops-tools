@@ -142,7 +142,7 @@ def test_valid_fractional_vector_dimension_boundaries_forward_real_sdk_request(m
     online = {"EnableOnlineStore": True, "StorageType": "InMemory"}
     with Stubber(sm) as service, Stubber(s3) as storage:
         service.add_client_error("describe_feature_group", "ResourceNotFound", expected_params={"FeatureGroupName": "qualification-features"})
-        storage.add_response("create_bucket", {}, {"Bucket": "qualification-data"})
+        storage.add_response("list_buckets", {"Buckets": [{"Name": "qualification-data"}]}, {"Prefix": "qualification-data", "BucketRegion": "us-east-1"})
         service.add_response("create_feature_group", {"FeatureGroupArn": ARN}, request(FeatureDefinitions=definitions, OnlineStoreConfig=online))
         feature_store.define_feature_group(**arguments(feature_definitions=definitions, online_store_config=online))
         service.assert_no_pending_responses()

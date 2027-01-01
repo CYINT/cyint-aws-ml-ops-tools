@@ -170,16 +170,19 @@ def test_bucket_creation_uses_correct_regional_request(region):
     if region != "us-east-1":
         request["CreateBucketConfiguration"] = {"LocationConstraint": region}
     with Stubber(s3) as stub:
-        stub.add_response("create_bucket", {}, request)
+        if region == "us-east-1":
+            stub.add_response("list_buckets", {"Buckets": [{"Name": "qualification-bucket"}]}, {"Prefix": "qualification-bucket", "BucketRegion": "us-east-1"})
+        else:
+            stub.add_response("create_bucket", {}, request)
         create_s3bucket_if_not_exist("qualification-bucket", s3)
         stub.assert_no_pending_responses()
 
 
 @pytest.mark.parametrize("code,accepted", [("BucketAlreadyOwnedByYou", True), ("BucketAlreadyExists", False), ("AccessDenied", False)])
 def test_bucket_errors_do_not_hide_other_owner_or_denied_access(code, accepted):
-    s3 = boto3.client("s3", region_name="us-east-1")
+    s3 = boto3.client("s3", region_name="us-west-2")
     with Stubber(s3) as stub:
-        stub.add_client_error("create_bucket", code, expected_params={"Bucket": "qualification-bucket"})
+        stub.add_client_error("create_bucket", code, expected_params={"Bucket": "qualification-bucket", "CreateBucketConfiguration": {"LocationConstraint": "us-west-2"}})
         if accepted:
             create_s3bucket_if_not_exist("qualification-bucket", s3)
         else:
@@ -202,7 +205,7 @@ def test_define_experiment_preserves_whole_training_path_without_live_calls(clie
     component2 = "cyint-metadata-" + "b" * 32
     trial = "trial-dataset-0-hparams-0-1700000000"
     with Stubber(s3) as storage, Stubber(client) as sm:
-        storage.add_response("create_bucket", {}, {"Bucket": "qualification-bucket"})
+        storage.add_response("list_buckets", {"Buckets": [{"Name": "qualification-bucket"}]}, {"Prefix": "qualification-bucket", "BucketRegion": "us-east-1"})
         sm.add_response("create_experiment", {}, {"ExperimentName": "qualification-model-run", "Description": "hypothesis"})
         start(sm, component1, display="qualification-model-run")
         end(sm, component1, {"epochs": {"NumberValue": 2.0}, **({"rate": {"StringValue": "[0.1]"}} if grid else {})})
