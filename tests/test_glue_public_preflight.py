@@ -96,7 +96,8 @@ def test_real_sdk_full_public_sequence_reads_before_writes_and_preserves_configu
     glue.meta.events.register("before-parameter-build.*.*", lambda model, **kw: order.append(model.name))
     s3.meta.events.register("before-parameter-build.*.*", lambda model, **kw: order.append(model.name))
     mocker.patch.object(jobs.boto3, "client", side_effect=[glue, s3])
-    configuration = {"DefaultArguments": {"--qualification": "true"}, "MaxRetries": 1}
+    configuration = {"DefaultArguments": {"--qualification": "true"}, "MaxRetries": 1,
+                     "Role": "intended-role", "SecurityConfiguration": "intended-security"}
     original = deepcopy(configuration)
     command = {"Name": "glueetl", "ScriptLocation": "s3://qualification-scripts/" + key, "PythonVersion": "3"}
     action = [{"JobName": "qualification-job"}]
@@ -105,16 +106,37 @@ def test_real_sdk_full_public_sequence_reads_before_writes_and_preserves_configu
         g.add_client_error("get_trigger", "EntityNotFoundException", expected_params={"Name": "qualification-trigger"})
         storage.add_response("list_buckets", {"Buckets": [{"Name": "qualification-scripts"}]}, {"Prefix": "qualification-scripts", "BucketRegion": "us-east-1"})
         storage.add_response("put_object", {}, {"Bucket": "qualification-scripts", "Key": key, "IfNoneMatch": "*", "Body": ANY})
-        g.add_response("create_job", {}, {"Name": "qualification-job", "Role": "qualification", "Command": command})
-        g.add_response("update_job", {}, {"JobName": "qualification-job", "JobUpdate": {**original, "Role": "qualification", "Command": command}})
+        g.add_response("create_job", {"Name": "qualification-job"}, {"Name": "qualification-job", **original, "Command": command})
         g.add_response("create_trigger", {}, {"Name": "qualification-trigger", "Type": "ON_DEMAND", "Actions": action})
         g.add_response("update_trigger", {}, {"Name": "qualification-trigger", "TriggerUpdate": {"Actions": action}})
         result = jobs.define_job(**arguments(file_location=source, job_configuration=configuration))
         g.assert_no_pending_responses()
         storage.assert_no_pending_responses()
-    assert order == ["GetJob", "GetTrigger", "ListBuckets", "PutObject", "CreateJob", "UpdateJob", "CreateTrigger", "UpdateTrigger"]
-    assert result["job"] == {} and result["trigger"] == {}
+    assert order == ["GetJob", "GetTrigger", "ListBuckets", "PutObject", "CreateJob", "CreateTrigger", "UpdateTrigger"]
+    assert result["job"] == {"JobName": "qualification-job"} and result["trigger"] == {}
     assert configuration == original
+
+
+def test_create_denied_never_exposes_a_partial_job_or_updates_triggers(mocker, tmp_path):
+    glue, s3 = clients(mocker)
+    glue.get_job.side_effect = ClientError({"Error": {"Code": "EntityNotFoundException"}}, "GetJob")
+    glue.create_job.side_effect = ClientError({"Error": {"Code": "AccessDeniedException"}}, "CreateJob")
+    s3.meta.region_name = "us-east-1"
+    s3.list_buckets.return_value = {"Buckets": [{"Name": "qualification-scripts"}]}
+    source = tmp_path / "script.py"
+    source.write_bytes(b"pass")
+    config = {"Role": "restricted-role", "SecurityConfiguration": "required", "MaxRetries": 0}
+    with pytest.raises(ClientError, match="AccessDeniedException"):
+        jobs.define_job(**arguments(file_location=source, job_configuration=config))
+    assert glue.create_job.call_count == 1
+    request = glue.create_job.call_args.kwargs
+    assert request == {"Name": "qualification-job", **config, "Command": {
+        "Name": "glueetl", "PythonVersion": "3",
+        "ScriptLocation": "s3://qualification-scripts/" + s3.put_object.call_args.kwargs["Key"],
+    }}
+    glue.update_job.assert_not_called()
+    glue.create_trigger.assert_not_called()
+    glue.update_trigger.assert_not_called()
 
 
 def test_update_denied_leaves_running_script_and_trigger_untouched(mocker, tmp_path):

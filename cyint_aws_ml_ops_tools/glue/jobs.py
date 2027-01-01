@@ -124,7 +124,9 @@ def prepare_job_requests(name, command, destination_key, role_arn, python_versio
     configuration = deepcopy(job_configuration)
     configuration["Command"] = command_object
     configuration.setdefault("Role", role_arn)
-    create = {"Name": name, "Role": role_arn, "Command": command_object}
+    # Creation must not expose an executable under a temporary role or
+    # incomplete security settings, even if a subsequent request would fail.
+    create = {**configuration, "Name": name}
     update = {"JobName": name, "JobUpdate": configuration}
     validate_glue_request("CreateJob", create)
     validate_glue_request("UpdateJob", update)
@@ -134,7 +136,10 @@ def prepare_job_requests(name, command, destination_key, role_arn, python_versio
 def apply_job_requests(glueclient, new_job, requests):
     create, update = requests
     if new_job:
-        glueclient.create_job(**create)
+        response = dict(glueclient.create_job(**create))
+        if "Name" in response:
+            response["JobName"] = response.pop("Name")
+        return response
     return glueclient.update_job(**update)
 
 

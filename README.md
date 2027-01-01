@@ -128,7 +128,10 @@ The public Glue job entrypoint validates complete create/update job and trigger
 payloads against the installed botocore request schemas, then reads current job and
 trigger state and checks trigger compatibility before its first S3/job/trigger write.
 Unknown or denied state lookups and structurally invalid nested configuration stop
-before mutation. Job configuration is copied rather than modified in place.
+before mutation. The library copies the job configuration. New jobs receive the
+complete configuration in one CreateJob request. An explicit Role in that
+configuration takes precedence over the fallback role for both creation and
+updates. The response exposes the job name as JobName for both operations.
 This preflight does not make multi-service operations atomic: later provider I/O
 failures can leave partial changes, so callers must reconcile state before retrying.
 
